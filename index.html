@@ -13,9 +13,9 @@ body{margin:0;overflow:hidden;font:14px system-ui,sans-serif;background:#2b2140}
 "cannon-es":"https://cdn.jsdelivr.net/npm/cannon-es@0.20.0/dist/cannon-es.js"}}</script>
 </head><body>
 <script type="application/json" id="embed">null</script>
-<script type="application/json" id="builtin">["// Guns plugin for NyaForge: adds a Guns tab. Toy game guns, fire in Play mode.\nconst T = Forge.THREE;\nconst guns = { Pistol: [1, 0, .12, '#444a55'], Shotgun: [8, .09, .3, '#7a4a2a'], Blaster: [3, .02, .22, '#22c7d6'] };\nlet current = null, model = null, hand = null;\n\nfunction holster() { model?.removeFromParent(); model = current = null; }\nfunction equip(name) {\n  holster();\n  current = guns[name];\n  const [, , len, color] = current;\n  model = new T.Group();\n  const mat = new T.MeshStandardMaterial({ color, metalness: .7, roughness: .35 });\n  const barrel = new T.Mesh(new T.BoxGeometry(.035, .045, len), mat);\n  barrel.position.z = -len / 2;\n  const grip = new T.Mesh(new T.BoxGeometry(.03, .09, .04), mat);\n  grip.position.set(0, -.055, -.02); grip.rotation.x = -.25;\n  model.add(barrel, grip);\n  const right = Forge.controllers().find(c => c.userData.src?.handedness === 'right');\n  if (right) { hand = right; right.add(model); }\n  else { hand = null; Forge.camera.add(model); model.position.set(.18, -.16, -.35); }\n}\n\nForge.onTrigger('guns', (origin, dir, controller) => {\n  if (!current || !Forge.isTesting() || (controller && controller !== hand)) return false;\n  const [pellets, spread] = current;\n  for (let i = 0; i \u003c pellets; i++) {\n    const d = dir.clone();\n    d.x += (Math.random() - .5) * spread; d.y += (Math.random() - .5) * spread; d.z += (Math.random() - .5) * spread;\n    d.normalize();\n    const end = Forge.fire(origin, d) ?? origin.clone().addScaledVector(d, 15);\n    const from = model.localToWorld(new T.Vector3(0, 0, -current[2]));\n    const tracer = new T.Line(new T.BufferGeometry().setFromPoints([from, end]), new T.LineBasicMaterial({ color: '#fff27a' }));\n    tracer.userData.life = .06;\n    Forge.fx.add(tracer);\n  }\n  return true;\n});\n\nForge.tab('Guns', [...Object.keys(guns).map(n => [n, () => equip(n)]), ['Holster', holster]]);\n", "// Better Physics: smoother solver, friction and bounce, touchable objects, stronger throws and spin.\nconst C = Forge.CANNON, T = Forge.THREE;\nlet world = null, hands = [];\nconst tracked = new Map(), touching = new Set();\n\nfunction setup(w) {\n  world = w; tracked.clear(); touching.clear();\n  w.solver.iterations = 25;\n  w.allowSleep = true;\n  w.defaultContactMaterial.friction = .55;\n  w.defaultContactMaterial.restitution = .25;\n  w.defaultContactMaterial.contactEquationStiffness = 1e8;\n  // 4 touch points per side: fingertips and wrist, or the controller\n  hands = Array.from({ length: 8 }, () => {\n    const b = new C.Body({ type: C.Body.KINEMATIC, mass: 0, shape: new C.Sphere(.028) });\n    b.position.set(0, -50, 0); w.addBody(b); return b;\n  });\n}\n\nfunction points(c) {\n  const { src, hand, grip } = c.userData;\n  if (!src) return [];\n  if (!src.hand) return [grip];\n  return ['index-finger-tip', 'thumb-tip', 'middle-finger-tip', 'wrist'].map(n => hand.joints[n]);\n}\n\nForge.onUpdate(dt => {\n  if (!Forge.world || !dt) return;\n  if (Forge.world !== world) setup(Forge.world);\n\n  const all = Forge.controllers().flatMap((c, i) => { const p = points(c); return [0, 1, 2, 3].map(j => p[j]); });\n  all.forEach((node, i) => {\n    const b = hands[i];\n    if (!node) { b.position.set(0, -50, 0); b.velocity.setZero(); return; }\n    const p = node.getWorldPosition(new T.Vector3());\n    const jump = b.position.y \u003c -40;\n    b.velocity.set(jump ? 0 : (p.x - b.position.x) / dt, jump ? 0 : (p.y - b.position.y) / dt, jump ? 0 : (p.z - b.position.z) / dt);\n    b.position.set(p.x, p.y, p.z);\n    for (const o of Forge.objects) {\n      const u = o.userData, key = i + o.uuid;\n      if (!u.body) continue;\n      const near = p.distanceTo(o.position) \u003c .14;\n      if (near && u.body.type === C.Body.DYNAMIC) u.body.wakeUp();\n      // touch a button to press it\n      if (u.t === 'button') {\n        if (near && !touching.has(key)) { touching.add(key); Forge.hit(o, new T.Vector3()); return; }\n        if (!near) touching.delete(key);\n      }\n    }\n  });\n\n  // throwing: remember recent motion while held, apply it on release\n  const held = Forge.held();\n  for (const o of held) {\n    const list = tracked.get(o) ?? [];\n    list.push({ p: o.getWorldPosition(new T.Vector3()), q: o.getWorldQuaternion(new T.Quaternion()), dt });\n    if (list.length > 6) list.shift();\n    tracked.set(o, list);\n  }\n  for (const [o, list] of tracked) {\n    if (held.includes(o)) continue;\n    tracked.delete(o);\n    const b = o.userData.body;\n    if (!b || b.type !== C.Body.DYNAMIC || list.length \u003c 2) continue;\n    const a = list[0], z = list[list.length - 1];\n    const time = list.slice(1).reduce((n, s) => n + s.dt, 0);\n    const v = z.p.clone().sub(a.p).multiplyScalar(1.2 / time);\n    const d = z.q.clone().multiply(a.q.clone().invert());\n    const k = (d.w \u003c 0 ? -2 : 2) / time;\n    b.velocity.set(v.x, v.y, v.z);\n    b.angularVelocity.set(d.x * k, d.y * k, d.z * k);\n  }\n});\n", "// Quest 2 Controllers Visible: draws Quest 2 style controllers where your controllers are.\nconst T = Forge.THREE;\nconst white = new T.MeshStandardMaterial({ color: '#e9e9ec', roughness: .5 });\nconst black = new T.MeshStandardMaterial({ color: '#17171a', roughness: .4 });\n\nfunction part(parent, geo, mat, x, y, z) {\n  const m = new T.Mesh(geo, mat); m.position.set(x, y, z); parent.add(m); return m;\n}\nfunction build() {\n  const g = new T.Group();\n  const handle = part(g, new T.CapsuleGeometry(.019, .075, 6, 16), white, 0, -.02, .035);\n  handle.rotation.x = 1.0;\n  const face = part(g, new T.CylinderGeometry(.033, .028, .022, 24), white, 0, .012, -.012);\n  const ring = part(g, new T.TorusGeometry(.052, .008, 12, 40), white, 0, .022, -.055);\n  ring.rotation.x = 1.15;\n  const stick = new T.Group(); stick.position.set(0, .024, -.018); g.add(stick);\n  part(stick, new T.CylinderGeometry(.004, .004, .014, 8), black, 0, .006, 0);\n  part(stick, new T.CylinderGeometry(.01, .01, .005, 20), black, 0, .015, 0);\n  const b1 = part(g, new T.CylinderGeometry(.006, .006, .005, 16), black, .016, .025, -.004);\n  const b2 = part(g, new T.CylinderGeometry(.006, .006, .005, 16), black, .018, .025, -.022);\n  const trigger = part(g, new T.BoxGeometry(.017, .02, .022), black, 0, -.012, -.035);\n  return { g, stick, b1, b2, trigger };\n}\n\nconst models = new Map();\nForge.onFrame(() => {\n  for (const c of Forge.controllers()) {\n    const { src, grip, dot } = c.userData;\n    let m = models.get(c);\n    if (!m) { m = build(); grip.add(m.g); models.set(c, m); }\n    m.g.visible = !!src && !src.hand;\n    dot.visible = false;\n    if (!m.g.visible) continue;\n    const left = src.handedness === 'left';\n    m.b1.position.x = left ? -.016 : .016;\n    m.b2.position.x = left ? -.018 : .018;\n    const pad = src.gamepad;\n    if (!pad) continue;\n    m.stick.rotation.set((pad.axes[3] ?? 0) * .35, 0, -(pad.axes[2] ?? 0) * .35);\n    m.trigger.rotation.x = -(pad.buttons[0]?.value ?? 0) * .35;\n    m.b1.position.y = pad.buttons[4]?.pressed ? .022 : .025;\n    m.b2.position.y = pad.buttons[5]?.pressed ? .022 : .025;\n  }\n});\n"]</script>
+<script type="application/json" id="builtin">["// Guns plugin for NyaForge: adds a Guns tab. Toy game guns, fire in Play mode.\nconst T = Forge.THREE;\nconst guns = { Pistol: [1, 0, .12, '#444a55'], Shotgun: [8, .09, .3, '#7a4a2a'], Blaster: [3, .02, .22, '#22c7d6'] };\nlet current = null, model = null, hand = null;\n\nfunction holster() { model?.removeFromParent(); model = current = null; }\nfunction equip(name) {\n  holster();\n  current = guns[name];\n  const [, , len, color] = current;\n  model = new T.Group();\n  const mat = new T.MeshStandardMaterial({ color, metalness: .7, roughness: .35 });\n  const barrel = new T.Mesh(new T.BoxGeometry(.035, .045, len), mat);\n  barrel.position.z = -len / 2;\n  const grip = new T.Mesh(new T.BoxGeometry(.03, .09, .04), mat);\n  grip.position.set(0, -.055, -.02); grip.rotation.x = -.25;\n  model.add(barrel, grip);\n  const right = Forge.controllers().find(c => c.userData.src?.handedness === 'right');\n  if (right) { hand = right; right.add(model); }\n  else { hand = null; Forge.camera.add(model); model.position.set(.18, -.16, -.35); }\n}\n\nForge.onTrigger('guns', (origin, dir, controller) => {\n  if (!current || !Forge.isTesting() || (controller && controller !== hand)) return false;\n  const [pellets, spread] = current;\n  for (let i = 0; i \u003c pellets; i++) {\n    const d = dir.clone();\n    d.x += (Math.random() - .5) * spread; d.y += (Math.random() - .5) * spread; d.z += (Math.random() - .5) * spread;\n    d.normalize();\n    const end = Forge.fire(origin, d) ?? origin.clone().addScaledVector(d, 15);\n    const from = model.localToWorld(new T.Vector3(0, 0, -current[2]));\n    const tracer = new T.Line(new T.BufferGeometry().setFromPoints([from, end]), new T.LineBasicMaterial({ color: '#fff27a' }));\n    tracer.userData.life = .06;\n    Forge.fx.add(tracer);\n  }\n  return true;\n});\n\nForge.tab('Guns', [...Object.keys(guns).map(n => [n, () => equip(n)]), ['Holster', holster]]);\n", "// Better Physics: smoother solver, friction and bounce, touchable objects, stronger throws and spin.\nconst C = Forge.CANNON, T = Forge.THREE;\nlet world = null, hands = [];\nconst tracked = new Map(), touching = new Set();\n\nfunction setup(w) {\n  world = w; tracked.clear(); touching.clear();\n  w.solver.iterations = 25;\n  w.allowSleep = true;\n  w.defaultContactMaterial.friction = .55;\n  w.defaultContactMaterial.restitution = .25;\n  w.defaultContactMaterial.contactEquationStiffness = 1e8;\n  // 4 touch points per side: fingertips and wrist, or the controller\n  hands = Array.from({ length: 8 }, () => {\n    const b = new C.Body({ type: C.Body.KINEMATIC, mass: 0, shape: new C.Sphere(.028) });\n    b.position.set(0, -50, 0); w.addBody(b); return b;\n  });\n}\n\nfunction points(c) {\n  const { src, hand, grip } = c.userData;\n  if (!src) return [];\n  if (!src.hand) return [grip];\n  return ['index-finger-tip', 'thumb-tip', 'middle-finger-tip', 'wrist'].map(n => hand.joints[n]);\n}\n\nForge.onUpdate(dt => {\n  if (!Forge.world || !dt) return;\n  if (Forge.world !== world) setup(Forge.world);\n\n  const all = Forge.controllers().flatMap((c, i) => { const p = points(c); return [0, 1, 2, 3].map(j => p[j]); });\n  all.forEach((node, i) => {\n    const b = hands[i];\n    if (!node) { b.position.set(0, -50, 0); b.velocity.setZero(); return; }\n    const p = node.getWorldPosition(new T.Vector3());\n    const jump = b.position.y \u003c -40;\n    b.velocity.set(jump ? 0 : (p.x - b.position.x) / dt, jump ? 0 : (p.y - b.position.y) / dt, jump ? 0 : (p.z - b.position.z) / dt);\n    b.position.set(p.x, p.y, p.z);\n    for (const o of Forge.objects) {\n      const u = o.userData, key = i + o.uuid;\n      if (!u.body) continue;\n      const near = p.distanceTo(o.position) \u003c .14;\n      if (near && u.body.type === C.Body.DYNAMIC) u.body.wakeUp();\n      // touch a button to press it\n      if (u.t === 'button') {\n        if (near && !touching.has(key)) { touching.add(key); Forge.hit(o, new T.Vector3()); return; }\n        if (!near) touching.delete(key);\n      }\n    }\n  });\n\n  // throwing: remember recent motion while held, apply it on release\n  const held = Forge.held();\n  for (const o of held) {\n    const list = tracked.get(o) ?? [];\n    list.push({ p: o.getWorldPosition(new T.Vector3()), q: o.getWorldQuaternion(new T.Quaternion()), dt });\n    if (list.length > 6) list.shift();\n    tracked.set(o, list);\n  }\n  for (const [o, list] of tracked) {\n    if (held.includes(o)) continue;\n    tracked.delete(o);\n    const b = o.userData.body;\n    if (!b || b.type !== C.Body.DYNAMIC || list.length \u003c 2) continue;\n    const a = list[0], z = list[list.length - 1];\n    const time = list.slice(1).reduce((n, s) => n + s.dt, 0);\n    const v = z.p.clone().sub(a.p).multiplyScalar(1.2 / time);\n    const d = z.q.clone().multiply(a.q.clone().invert());\n    const k = (d.w \u003c 0 ? -2 : 2) / time;\n    b.velocity.set(v.x, v.y, v.z);\n    b.angularVelocity.set(d.x * k, d.y * k, d.z * k);\n  }\n});\n", "// Quest 2 Controllers Visible: the real Quest 2 (oculus-touch-v3) models, with moving buttons.\nconst factory = new Forge.ControllerFactory();\nfactory.path = 'https://cdn.jsdelivr.net/npm/@webxr-input-profiles/assets@1.0.19/dist/profiles';\nconst models = new Map();\nForge.onFrame(() => {\n  for (const c of Forge.controllers()) {\n    const { src, grip, dot } = c.userData;\n    let m = models.get(c);\n    if (m && m.src !== src) { grip.remove(m.model); models.delete(c); m = null; }\n    if (!m && src && !src.hand && src.gamepad) {\n      const feed = new Forge.THREE.Object3D();\n      const model = factory.createControllerModel(feed);\n      grip.add(model);\n      feed.dispatchEvent({ type: 'connected', data: { targetRayMode: 'tracked-pointer', handedness: src.handedness,\n        gamepad: src.gamepad, profiles: ['oculus-touch-v3'], hand: null } });\n      models.set(c, { model, src });\n    }\n    if (src) dot.visible = false;\n  }\n});\n", "// Mini apps. To make your own, copy base-app.js. Each app: start(), update(dt), stop().\nconst T = Forge.THREE, V = (x = 0, y = 0, z = 0) => new T.Vector3(x, y, z);\nlet base, items = [], score, group, timer;\nconst at = (x, y, z) => V(base.x + x, y, base.z + z);\nconst begin = () => { base = Forge.camera.getWorldPosition(V()); items = []; score = 0; timer = 0; };\nconst fingers = () => Forge.controllers().filter(c => c.userData.src).map(c => ({ c, p: Forge.handPos(c) }));\n\nForge.app('Bowling', {\n  start() {\n    begin();\n    for (let row = 0; row \u003c 4; row++) for (let i = 0; i \u003c= row; i++) {\n      const pin = Forge.put('cylinder', at((i - row / 2) * .26, .25, -3 - row * .24), { c: '#ffffff' });\n      pin.scale.set(.45, 1.6, .45); Forge.rebody(pin, .3); items.push(pin);\n    }\n    for (let i = 0; i \u003c 3; i++) Forge.put('ball', at((i - 1) * .35, .9, -.6), { c: '#ff4fa3' }, 3);\n    Forge.say('Grab a ball and throw it');\n  },\n  update() {\n    const down = items.filter(p => V(0, 1, 0).applyQuaternion(p.quaternion).y \u003c .7).length;\n    if (down !== score) { score = down; Forge.sfx(300 + down * 50, .15); Forge.say(down === 10 ? 'Strike! All 10 down' : down + ' pins down'); }\n  }\n});\n\nForge.app('Hoops', {\n  start() {\n    begin();\n    for (let i = 0; i \u003c 16; i++) {\n      const a = i / 16 * Math.PI * 2;\n      const rim = Forge.put('cube', at(Math.cos(a) * .3, 1.9, -2 + Math.sin(a) * .3), { c: '#ff8a2a', phys: false });\n      rim.scale.setScalar(.2); Forge.rebody(rim);\n    }\n    for (let i = 0; i \u003c 4; i++) items.push(Forge.put('ball', at((i - 1.5) * .35, .8, -.6), { c: '#e0672e' }));\n    Forge.say('Throw through the orange ring');\n  },\n  update() {\n    const hoop = at(0, 1.9, -2);\n    for (const b of items) {\n      const inside = Math.hypot(b.position.x - hoop.x, b.position.z - hoop.z) \u003c .24;\n      if (inside && b.userData.last > hoop.y && b.position.y \u003c= hoop.y) { score += 2; Forge.sfx(660, .3); Forge.say('Swish! ' + score + ' points'); }\n      b.userData.last = b.position.y;\n    }\n  }\n});\n\nForge.app('Air Paint', {\n  start() { begin(); group = new T.Group(); Forge.scene.add(group); Forge.say('Hold trigger or pinch to paint'); },\n  update() {\n    Forge.controllers().forEach((c, i) => {\n      if (!c.userData.pressing) return;\n      const dot = new T.Mesh(new T.SphereGeometry(.012, 8, 6), new T.MeshBasicMaterial({ color: new T.Color().setHSL((score++ / 200 + i / 2) % 1, .9, .65) }));\n      dot.position.copy(Forge.handPos(c)); group.add(dot);\n      if (group.children.length > 1500) group.remove(group.children[0]);\n    });\n  },\n  stop() { group?.removeFromParent(); }\n});\n\nForge.app('Piano', {\n  start() {\n    begin();\n    [262, 294, 330, 349, 392, 440, 494, 523].forEach((f, i) => {\n      const key = Forge.put('cube', at((i - 3.5) * .11, 1, -.55), { c: '#ffffff', phys: false });\n      key.scale.set(.32, .15, .9); items.push({ key, f, down: false, y: 1 });\n    });\n    Forge.say('Tap the keys with your hands');\n  },\n  update() {\n    const tips = fingers();\n    for (const k of items) {\n      const hit = tips.find(t => Math.abs(t.p.x - k.key.position.x) \u003c .055 && Math.abs(t.p.y - k.y) \u003c .07 && Math.abs(t.p.z - k.key.position.z) \u003c .15);\n      if (hit && !k.down) { Forge.sfx(k.f, .6); Forge.buzz(.4, 30, hit.c); }\n      k.down = !!hit;\n      k.key.position.y += ((hit ? k.y - .03 : k.y) - k.key.position.y) * .4;\n    }\n  }\n});\n\nForge.app('Tower', {\n  start() {\n    begin();\n    const colors = ['#ff9ecf', '#8ee3f5', '#fff27a', '#9dffb0'];\n    for (let i = 0; i \u003c 16; i++) items.push(Forge.put('cube', at((i % 4 - 1.5) * .4, .2, -1.1 - Math.floor(i / 4) * .35), { c: colors[i % 4] }));\n    Forge.say('Stack them as high as you can');\n  },\n  update(dt) {\n    if ((timer += dt) \u003c .5) return;\n    timer = 0;\n    const top = Math.max(...items.filter(o => o.parent && o.userData.body?.velocity.length() \u003c .05).map(o => o.position.y + .15), 0);\n    if (top > score + .05) { score = top; Forge.sfx(500 + top * 200, .2); Forge.say('Tallest: ' + top.toFixed(1) + ' m'); }\n  }\n});\n", "// Finger Physics mod: every hand joint is a solid collider, so single fingers can poke, roll and carry things.\nconst C = Forge.CANNON;\nlet world, bodies = [], on = true;\nconst label = () => Forge.tab('Mods', [['Finger physics: ' + (on ? 'on' : 'off'), () => { on = !on; label(); }]]);\nlabel();\n\nForge.onUpdate(dt => {\n  if (!Forge.world || !dt) return;\n  if (world !== Forge.world) {\n    world = Forge.world;\n    bodies = Array.from({ length: 50 }, () => {\n      const b = new C.Body({ type: C.Body.KINEMATIC, mass: 0, shape: new C.Sphere(.01) });\n      b.position.set(0, -50, 0); world.addBody(b); return b;\n    });\n  }\n  const joints = Forge.controllers().flatMap(c => {\n    const list = c.userData.src?.hand && on ? Object.values(c.userData.hand.joints) : [];\n    return Array.from({ length: 25 }, (_, i) => list[i]);\n  });\n  joints.forEach((j, i) => {\n    const b = bodies[i];\n    if (!j) { b.position.set(0, -50, 0); b.velocity.setZero(); return; }\n    const p = j.getWorldPosition(new Forge.THREE.Vector3()), r = j.jointRadius || .01;\n    if (b.shapes[0].radius !== r) { b.shapes[0].radius = r; b.shapes[0].updateBoundingSphereRadius(); b.updateBoundingRadius(); }\n    const fresh = b.position.y \u003c -40;\n    b.velocity.set(fresh ? 0 : (p.x - b.position.x) / dt, fresh ? 0 : (p.y - b.position.y) / dt, fresh ? 0 : (p.z - b.position.z) / dt);\n    b.position.set(p.x, p.y, p.z); b.aabbNeedsUpdate = true;\n  });\n});\n"]</script>
 <div id="bar">
-<button id="run">Run in browser</button><button id="mod">Load plugin (.js)</button><button id="forget">Forget added plugins</button><button id="exp">Build game file</button><button id="imp">Open scene</button><button id="sav">Download scene</button><button id="adult">18+ gore: off</button>
+<button id="run">Run in browser</button><button id="mod">Load plugin (.js)</button><button id="forget">Forget added plugins</button><button id="exp">Build game file</button><button id="imp">Open scene</button><button id="sav">Download scene</button><button id="adult">Realism mode: off</button>
 <input id="file" type="file" hidden></div>
 <script type="module">
 const SOURCE='<!DOCTYPE html>\n'+document.documentElement.outerHTML;
@@ -23,6 +23,7 @@ import * as THREE from 'three';
 import * as CANNON from 'cannon-es';
 import {VRButton} from 'three/addons/webxr/VRButton.js';
 import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {XRControllerModelFactory} from 'three/addons/webxr/XRControllerModelFactory.js';
 import {XRHandModelFactory} from 'three/addons/webxr/XRHandModelFactory.js';
 
 const V=()=>new THREE.Vector3(), $=id=>document.getElementById(id);
@@ -77,6 +78,87 @@ function wound(m,towards){
   w.add(meat,bone); m.add(w); spurts.push({w,t:4}); stain(m.position.x,m.position.z,.1,.12);
 }
 
+// ---------- tearing ----------
+const gore=new THREE.Group(), pulls=new Map(); let chains=[];
+const vert=new THREE.CylinderGeometry(.016,.016,.02,10), spur=new THREE.BoxGeometry(.055,.007,.011);
+const ORGANS=[['#7a0d12',.04,[1,1.2,.9]],['#4d1410',.055,[1.4,.8,.8]],['#b56a70',.05,[.8,1.5,.7]],['#c4847c',.045,[1.2,.9,.9]],['#d18f88',0,[1,1,1]]];
+function handPos(c){
+  const {src,hand,grip}=c.userData;
+  return ((src?.hand&&hand.joints['index-finger-tip'])||grip).getWorldPosition(V());
+}
+function spine(anchor){
+  const bone=new THREE.MeshStandardMaterial({color:'#e3d8bd',roughness:.45}), top=anchor();
+  const meshes=Array.from({length:14},()=>{const m=new THREE.Mesh(vert,bone);m.add(new THREE.Mesh(spur,bone));gore.add(m);return m});
+  const pts=meshes.map((m,i)=>top.clone().setY(top.y-i*.028));
+  chains.push({anchor,meshes,pts,prev:pts.map(p=>p.clone()),t:0});
+}
+function stepSpines(dt){
+  for(const c of chains){
+    c.t+=dt; const e=Math.max(0,1-c.t/8);
+    if(c.anchor)c.pts[0].copy(c.anchor());
+    c.pts.forEach((p,i)=>{
+      if(!i&&c.anchor)return;
+      const v=p.clone().sub(c.prev[i]).multiplyScalar(.96); c.prev[i].copy(p); p.add(v); p.y-=9.8*dt*dt;
+      p.x+=Math.sin(c.t*18-i*.9)*.007*e; p.z+=Math.cos(t2(c.t)-i*.8)*.005*e;
+    });
+    for(let i=1;i<c.pts.length;i++){const a=c.pts[i-1],d=c.pts[i].clone().sub(a).setLength(.028);c.pts[i].copy(a).add(d);c.pts[i].y=Math.max(.016,c.pts[i].y)}
+    c.meshes.forEach((m,i)=>{m.position.copy(c.pts[i]);const d=c.pts[Math.max(0,i-1)].clone().sub(c.pts[i+1]??c.pts[i]).normalize();m.quaternion.setFromUnitVectors(V().set(0,1,0),d)});
+  }
+}
+const t2=t=>t*14;
+function sever(m){
+  const u=m.userData; if(!u.joint)return;
+  world.removeConstraint(u.joint); u.joint=null;
+  const t=u.torso; sfx(140,.3,.3,'sawtooth',.3); buzz(1,150); wound(m,t.position); wound(t,m.position); blood(m.position,70);
+  if(u.head)spine(()=>m.localToWorld(V().set(0,-.08,0)));
+}
+// second hand on a held torso reaches inside: front gives an organ, back gives the spine
+function reach(c,t){
+  const at=handPos(c), back=t.worldToLocal(at.clone()).z<0, u=t.userData;
+  u.organs??=[...ORGANS]; if(back?u.spineOut:!u.organs.length)return;
+  let mesh3=null;
+  if(!back){
+    const [color,r,scale]=u.organs[u.organs.length-1];
+    const geo=r?new THREE.SphereGeometry(r,20,14):new THREE.TorusKnotGeometry(.035,.012,80,8,3,5);
+    geo.userData.box=[.07,.07,.07]; mesh3=new THREE.Mesh(geo,wet({color})); mesh3.scale.set(...scale); gore.add(mesh3);
+  }
+  const cord=new THREE.Mesh(new THREE.CylinderGeometry(.009,.009,1,8),wet({color:'#7c1a1a'})); gore.add(cord);
+  pulls.set(c,{t,back,mesh:mesh3,cord,from:t.worldToLocal(at.clone()),out:false});
+}
+function stepPulls(){
+  for(const [c,p] of pulls){
+    const hand=handPos(c), from=p.t.localToWorld(p.from.clone()), d=hand.distanceTo(from);
+    p.mesh?.position.copy(hand);
+    if(p.out)continue;
+    p.cord.position.copy(from).lerp(hand,.5); p.cord.scale.set(Math.max(.3,1-d*2),d,Math.max(.3,1-d*2));
+    p.cord.quaternion.setFromUnitVectors(V().set(0,1,0),hand.clone().sub(from).normalize());
+    if(d>(p.back?.4:.25)){
+      p.out=true; gore.remove(p.cord); blood(from,80); stain(from.x,from.z,.15,.12);
+      if(p.back){p.t.userData.spineOut=true; spine(()=>handPos(c)); p.chain=chains[chains.length-1]}
+      else p.t.userData.organs.pop();
+    }
+  }
+}
+function release(c){
+  const p=pulls.get(c); if(!p)return; pulls.delete(c); gore.remove(p.cord);
+  if(p.chain)p.chain.anchor=null;
+  if(!p.mesh)return;
+  if(p.out&&testing){stuff.attach(p.mesh);p.mesh.userData={t:'organ',phys:true,keys:[]};body(p.mesh,.3)} else gore.remove(p.mesh);
+}
+function stepTear(dt){
+  for(const h of held.values()){
+    const u=h.o.userData; if(u.t!=='part')continue;
+    u.yank=h.v.length()>2.2?(u.yank??0)+1:0;
+  }
+  const inHand=[...held.values()].map(h=>h.o);
+  for(const m of [...stuff.children,...inHand]){
+    const u=m.userData; if(!u.joint)continue;
+    const limbHeld=inHand.includes(m), torsoHeld=inHand.includes(u.torso);
+    const stretch=m.getWorldPosition(V()).distanceTo(u.torso.getWorldPosition(V()))-u.rest;
+    if((limbHeld&&u.yank>2)||((limbHeld||torsoHeld)&&stretch>.14))sever(m);
+  }
+}
+
 // ---------- objects ----------
 const COLORS=['#ff9ecf','#8ee3f5','#fff27a','#9dffb0','#ffffff','#e0473e','#e8b59a','#333333'];
 const TEXTS=['Nya!','Start','Score: 0','Game Over','Press me'], ACTS=['none','spawn ball','toggle anim','explode','reset'];
@@ -105,7 +187,7 @@ function make(d){
   }
   o.userData=d; o.position.fromArray(d.p); o.quaternion.fromArray(d.q); o.scale.fromArray(d.s); stuff.add(o); return o;
 }
-function data(o){return {...o.userData,p:o.position.toArray(),q:o.quaternion.toArray(),s:o.scale.toArray()}}
+function data(o){return {...o.userData,p:o.position.toArray(),q:o.quaternion.toArray(),s:(tweens.get(o)?.to??o.scale).toArray()}}
 const serialize=()=>stuff.children.map(data);
 function load(list){select(null);stuff.clear();list.forEach(d=>make(structuredClone(d)))}
 function add(t,opt={}){
@@ -113,7 +195,7 @@ function add(t,opt={}){
   p.y=Math.max(p.y,t==='dummy'?.66:.2);
   const ui=t==='text'||t==='button';
   const o=make({t,p:p.toArray(),q:[0,0,0,1],s:[1,1,1],c:ui?'#fff27a':'#8ee3f5',phys:!ui&&t!=='lamp',keys:[],text:t==='button'?'Press me':'Nya!',act:'none',...opt});
-  if(!testing) select(o); else body(o);
+  if(!testing){select(o);popIn(o)} else body(o);
   return o;
 }
 function select(o){
@@ -138,7 +220,7 @@ function body(o,mass=1){
 }
 function setTest(on){
   if(on===testing)return;
-  [...held.keys()].forEach(drop);
+  [...held.keys()].forEach(drop); [...pulls.keys()].forEach(release);
   if(on){
     snapshot=serialize(); select(null); testing=true; time=0; animOn=true;
     world=new CANNON.World({gravity:new CANNON.Vec3(0,-9.8,0)});
@@ -150,12 +232,12 @@ function setTest(on){
       const torso=parts[0];
       parts.slice(1).forEach(m=>{
         const j=new CANNON.LockConstraint(torso.userData.body,m.userData.body,{maxForce:200});
-        j.collideConnected=false; world.addConstraint(j); m.userData.joint=j; m.userData.torso=torso; (torso.userData.limbs??=[]).push(m);
+        j.collideConnected=false; world.addConstraint(j); m.userData.joint=j; m.userData.torso=torso; m.userData.rest=m.position.distanceTo(torso.position); m.userData.head=m===parts[1]; (torso.userData.limbs??=[]).push(m);
       });
       stuff.remove(o);
     });
   } else {
-    testing=false; world=null; fx.clear(); spurts=[]; held.clear(); load(snapshot);
+    stopApp(); if(doll){rig.position.copy(doll.home);doll=null} testing=false; world=null; game=null; board.visible=false; sparks=[]; fx.clear(); spurts=[]; chains=[]; gore.clear(); held.clear(); load(snapshot);
   }
   draw();
 }
@@ -168,13 +250,13 @@ function blood(at,n=60,aim){
 }
 function hit(o,dir){
   const u=o.userData;
+  if(u.target) return pop(o);
   if(u.t==='button') return act(u.act);
   if(!u.body)return;
   u.body.wakeUp(); u.body.applyImpulse(new CANNON.Vec3(dir.x*3,dir.y*3,dir.z*3));
   if(u.t==='part'&&adult){
-    const cut=m=>{const j=m.userData.joint;if(!j)return;world.removeConstraint(j);m.userData.joint=null;
-      const t=m.userData.torso;wound(m,t.position);wound(t,m.position);blood(m.position,50)};
-    cut(o);u.limbs?.forEach(cut); blood(o.position,60,dir.clone().multiplyScalar(1.5));
+    u.dmg=(u.dmg??0)+1; blood(o.position,40,dir.clone().multiplyScalar(1.5));
+    if(u.dmg%3===0){sever(o);{const n=u.limbs?.find(m=>m.userData.joint);if(n)sever(n)}}
   }
 }
 function act(a){
@@ -201,7 +283,7 @@ let buttons=[];
 function cycle(list,v){return list[(list.indexOf(v)+1)%list.length]}
 function restyle(fn){const d=data(sel.o);fn(d);stuff.remove(sel.o);select(make(d))}
 function draw(){
-  const s=sel?.o, items=[[testing?'Stop (build)':'Play (test)',()=>setTest(!testing)]];
+  const s=sel?.o, items=[[testing?'Stop (build)':'Play (test)',()=>setTest(!testing)],['Target Rush',startRush]];
   if(!testing){
     ['cube','ball','cylinder','lamp','text','button'].forEach(t=>items.push(['+ '+t,()=>add(t)]));
     items.push(['+ dummy',()=>add('dummy',{c:'#333333'})]);
@@ -212,29 +294,176 @@ function draw(){
         ['Wider',()=>s.scale.x*=1.25],['Taller',()=>s.scale.y*=1.25],['Turn',turn(0,Math.PI/8)],['Tilt',turn(Math.PI/8,0)],
         ['Physics: '+(u.phys?'on':'off'),()=>u.phys=!u.phys],
         ['Add key ('+u.keys.length+')',()=>{const d=data(s);u.keys.push({p:d.p,q:d.q,s:d.s})}],['Clear keys',()=>u.keys=[]],
-        ['Copy',()=>{const d=structuredClone(data(s));d.p[0]+=.35;select(make(d))}],['Delete',()=>{stuff.remove(s);select(null)}]);
+        ['Copy',()=>{const d=structuredClone(data(s));d.p[0]+=.35;select(make(d))}],['Delete',()=>{popOut(s);select(null);sfx(400,.2,.15,'sine',.3)}]);
       if(u.t==='text'||u.t==='button') items.push(['Next text',()=>restyle(d=>d.text=cycle(TEXTS,d.text))],['Type text',()=>{if(R.xr.isPresenting)return;const t=prompt('Text',u.text);if(t)restyle(d=>d.text=t)}]);
       if(u.t==='button') items.push(['Does: '+u.act,()=>u.act=cycle(ACTS,u.act)]);
     }
   }
   items.push(...extra);
   if(tabs.size){
-    if(tab!=='Build')items.splice(1,items.length,...tabs.get(tab));
-    items.splice(1,0,...['Build',...tabs.keys()].map(n=>[(n===tab?'> ':'')+n+' tab',()=>tab=n]));
+    if(tab!=='Build')items.splice(2,items.length,...tabs.get(tab));
+    items.splice(2,0,...['Build',...tabs.keys()].map(n=>[(n===tab?'> ':'')+n+' tab',()=>tab=n]));
   }
-  const g=canvas.getContext('2d'); g.fillStyle='#2b2140'; g.fillRect(0,0,768,640);
-  buttons=items.map(([name,fn],i)=>{
-    const x=8+(i%4)*190, y=8+Math.floor(i/4)*78;
-    g.fillStyle=i?'#ff9ecf':'#fff27a'; g.fillRect(x,y,182,70);
-    g.fillStyle='#1d1530'; g.font='bold 23px sans-serif'; g.textAlign='center'; g.textBaseline='middle'; g.fillText(name,x+91,y+35,170);
-    return {x,y,fn};
+  buttons=items.map(([name,fn],i)=>({name,fn,x:8+(i%4)*190,y:8+Math.floor(i/4)*78}));
+  render();
+}
+let hover=null, pressed=null, menuOpen=true, openK=0;
+function render(){
+  const g=canvas.getContext('2d'); g.clearRect(0,0,768,640);
+  const bg=g.createLinearGradient(0,0,768,640); bg.addColorStop(0,'#2b1c4a'); bg.addColorStop(1,'#140d26');
+  g.fillStyle=bg; g.beginPath(); g.roundRect(0,0,768,640,30); g.fill();
+  buttons.forEach((b,i)=>{
+    const on=hover===b.name, grow=pressed===b.name?-4:on?4:0;
+    g.fillStyle=on?'#ffffff':i?'#ff9ecf':'#fff27a';
+    g.beginPath(); g.roundRect(b.x-grow,b.y-grow,182+grow*2,70+grow*2,18); g.fill();
+    g.fillStyle='#1d1530'; g.font='bold 23px sans-serif'; g.textAlign='center'; g.textBaseline='middle'; g.fillText(b.name,b.x+91,b.y+35,166);
   });
+  g.fillStyle='#b9a8e0'; g.font='20px sans-serif'; g.fillText('X: apps     Y: menu',384,620);
   tex.needsUpdate=true;
 }
+panel.material.transparent=true;
+const meshRay=THREE.Mesh.prototype.raycast;
+panel.raycast=function(a,b){if(menuOpen)meshRay.call(this,a,b)};
+function toggleMenu(){menuOpen?menuOpen=false:summon();sfx(menuOpen?660:330,.12)}
+function stepMenu(dt){
+  openK=THREE.MathUtils.clamp(openK+(menuOpen?dt:-dt)*4.5,0,1);
+  const t=openK-1, e=1+2.7*t*t*t+1.7*t*t;
+  panel.visible=openK>0; panel.scale.setScalar(Math.max(.001,.6+.4*e)); panel.material.opacity=openK;
+  let h=null;
+  for(const c of ctrls){
+    const {src}=c.userData, y=!!src?.gamepad?.buttons[5]?.pressed;
+    if(src?.handedness==='left'){const x=!!src.gamepad?.buttons[4]?.pressed;if(y&&!c.userData.y)toggleMenu();if(x&&!c.userData.x)openApps(); c.userData.y=y;c.userData.x=x}
+    if(!src||!menuOpen)continue;
+    ray.ray.origin.setFromMatrixPosition(c.matrixWorld); ray.ray.direction.set(0,0,-1).transformDirection(c.matrixWorld);
+    const m=ray.intersectObject(panel)[0]; if(!m)continue;
+    const x=m.uv.x*768, py=(1-m.uv.y)*640;
+    h=buttons.find(b=>x>b.x&&x<b.x+182&&py>b.y&&py<b.y+70)?.name??h;
+  }
+  if(h!==hover){hover=h;if(h){sfx(900,.03,.03);buzz(.2,15)}render()}
+}
+addEventListener('keydown',e=>{if(e.code==='KeyM')toggleMenu();if(e.code==='KeyN')openApps()});
+R.xr.addEventListener('sessionstart',()=>setTimeout(summon,800));
+
+// ---------- sound and haptics ----------
+let audio;
+function sfx(f,len=.1,vol=.12,type='sine',slide=1){
+  try{
+    audio??=new AudioContext(); audio.resume(); const t=audio.currentTime, o=audio.createOscillator(), g=audio.createGain();
+    o.type=type; o.frequency.setValueAtTime(f,t); o.frequency.exponentialRampToValueAtTime(f*slide,t+len);
+    g.gain.setValueAtTime(vol,t); g.gain.exponentialRampToValueAtTime(.001,t+len); o.connect(g).connect(audio.destination); o.start(t); o.stop(t+len);
+  }catch(e){}
+}
+const buzz=(a,ms,c)=>(c?[c]:ctrls).forEach(c=>c.userData.src?.gamepad?.hapticActuators?.[0]?.pulse(a,ms));
+
+// ---------- Target Rush ----------
+let game=null, sparks=[];
+const board=new THREE.Sprite(new THREE.SpriteMaterial()); board.scale.set(2.4,.6,1); board.visible=false; scene.add(board);
+function say(text){board.material.map?.dispose();board.material.map=label(text,'#fff27a',640,160);board.material.needsUpdate=true;board.visible=true}
+function target(){
+  const gold=Math.random()<.15, o=add('ball',{target:true,gold,phys:false,c:gold?'#ffd21f':'#ff4fa3'});
+  const me=camera.getWorldPosition(V()); o.position.set(me.x+(Math.random()-.5)*2.6,.8+Math.random()*1.2,me.z-1-Math.random()*1.3);
+  o.material.emissive.set(o.userData.c); o.userData.y=o.position.y; o.userData.born=0; o.scale.setScalar(.01); o.userData.body.position.copy(o.position);
+}
+function pop(o){
+  const u=o.userData; if(!u.body||!game)return;
+  world.removeBody(u.body); u.body=null; stuff.remove(o);
+  game.combo=game.since<2?game.combo+1:1; game.since=0; game.score+=(u.gold?5:1)*Math.min(game.combo,5);
+  for(let i=0;i<24;i++){const m=new THREE.Mesh(drop3,new THREE.MeshBasicMaterial({color:u.c}));m.position.copy(o.position);m.scale.setScalar(2);fx.add(m);
+    sparks.push({m,t:.5,v:V().set(Math.random()-.5,Math.random()-.5,Math.random()-.5).multiplyScalar(3)})}
+  sfx(u.gold?880:500+game.combo*60,.18,.18,'triangle',2); buzz(.7,60); target();
+}
+function startRush(){
+  setTest(false); setTest(true); game={score:0,time:60,combo:0,since:9,shown:''}; menuOpen=false;
+  board.position.set(rig.position.x,2.3,rig.position.z-2.2); for(let i=0;i<4;i++)target();
+  sfx(440,.4,.2,'square',2);
+}
+function stepGame(dt){
+  for(const p of sparks){p.t-=dt;p.m.position.addScaledVector(p.v,dt);if(p.t<0)fx.remove(p.m)}
+  sparks=sparks.filter(p=>p.t>0);
+  if(!game)return;
+  game.time-=dt; game.since+=dt;
+  for(const o of [...stuff.children]){
+    const u=o.userData; if(!u.target||!u.body)continue;
+    u.born+=dt; o.scale.setScalar(Math.min(1,u.born*4)); o.position.y=u.y+Math.sin(u.born*2)*.08; u.body.position.copy(o.position);
+    if(u.born>.3&&ctrls.some(c=>c.userData.src&&handPos(c).distanceTo(o.position)<.18))pop(o);
+  }
+  const text=`${Math.ceil(game.time)}s   Score ${game.score}   x${Math.max(1,Math.min(game.combo,5))}`;
+  if(text!==game.shown){game.shown=text;say(text)}
+  if(game.time<=0){
+    let best=0; try{best=+localStorage.nyaBest||0;localStorage.nyaBest=Math.max(best,game.score)}catch(e){}
+    const end=(game.score>best?'New best! ':'Time! ')+game.score+' points';
+    game=null; [...stuff.children].forEach(o=>{if(o.userData.target){world.removeBody(o.userData.body);stuff.remove(o)}});
+    say(end); [523,659,784].forEach((f,i)=>setTimeout(()=>sfx(f,.25,.2,'triangle'),i*130)); summon();
+  }
+}
+
+// ---------- apps ----------
+const apps=new Map(); let app=null, doll=null, dollCam=false;
+function put(t,pos,opt,mass){const o=add(t,opt);o.position.copy(pos);const b=o.userData.body;if(b){b.position.copy(pos);if(mass&&b.mass){b.mass=mass;b.updateMassProperties()}}return o}
+function rebody(o,mass){if(o.userData.body)world.removeBody(o.userData.body);body(o,mass)}
+function stopApp(){app?.stop?.();app=null;board.visible=false}
+function launch(name){
+  setTest(false); setTest(true); app=apps.get(name); menuOpen=false;
+  const me=camera.getWorldPosition(V()); board.position.set(me.x,2.7,me.z-3);
+  try{app.start()}catch(e){alert(name+': '+e.message);stopApp()}
+}
+function appTab(){
+  tabs.set('Apps',[['Target Rush',startRush],...[...apps.keys()].map(n=>[n,()=>launch(n)]),['Quit app',()=>setTest(false)],
+    [doll?'Get up':'Ragdoll me',ragdoll],['Ragdoll cam: '+(dollCam?'on':'off'),()=>{dollCam=!dollCam;appTab()}]]);
+  draw();
+}
+function openApps(){
+  if(menuOpen&&tab==='Apps')return toggleMenu();
+  tab='Apps'; appTab(); summon(); sfx(520,.2,.12,'triangle',2);
+}
+
+// ---------- ragdoll yourself ----------
+function ragdoll(){
+  if(doll){
+    doll.parts.forEach(m=>{if(m.userData.body)world.removeBody(m.userData.body);stuff.remove(m)}); doll.joints.forEach(j=>world.removeConstraint(j));
+    rig.position.copy(doll.home); doll=null; return appTab();
+  }
+  setTest(true);
+  const eye=camera.getWorldPosition(V()), f=camera.getWorldDirection(V()).setY(0).normalize();
+  const g=make({t:'dummy',p:[eye.x+(dollCam?0:f.x*1.4),Math.max(.7,eye.y-.32),eye.z+(dollCam?0:f.z*1.4)],q:[0,0,0,1],s:[1,1,1],c:'#ff9ecf',keys:[]});
+  g.rotation.y=Math.atan2(f.x,f.z); g.updateMatrixWorld(true);
+  const parts=[...g.children];
+  parts.forEach(m=>{stuff.attach(m);m.userData={t:'part',phys:true,keys:[]};body(m,.6)}); stuff.remove(g);
+  const [torso,...rest]=parts, anchors=[[0,.21],[-.17,.18],[.17,.18],[-.08,-.21],[.08,-.21]];
+  const joints=rest.map((m,i)=>{
+    const [x,y]=anchors[i], w=torso.localToWorld(V().set(x/torso.scale.x,y/torso.scale.y,0)), b=m.userData.body;
+    const j=new CANNON.PointToPointConstraint(torso.userData.body,torso.userData.body.pointToLocalFrame(new CANNON.Vec3(w.x,w.y,w.z)),b,b.pointToLocalFrame(new CANNON.Vec3(w.x,w.y,w.z)));
+    j.collideConnected=false; world.addConstraint(j); return j;
+  });
+  torso.userData.body.velocity.set(f.x*2,1.5,f.z*2); torso.userData.body.angularVelocity.set(f.z*3,0,-f.x*3);
+  doll={parts,joints,home:rig.position.clone()}; sfx(200,.4,.2,'square',.4); buzz(1,200); menuOpen=false; appTab();
+}
+function stepDoll(){
+  if(!doll||!dollCam)return;
+  const head=doll.parts[1].position, me=camera.getWorldPosition(V());
+  rig.position.add(head.clone().sub(me).multiplyScalar(.25));
+}
+
+// ---------- pop-in and shrink-out animations ----------
+const tweens=new Map();
+function tween(o,dt){
+  const w=tweens.get(o); w.t=Math.min(1,w.t+dt*4); const k=w.t-1;
+  o.scale.copy(w.to).multiplyScalar(w.out?Math.max(.001,1-w.t):Math.max(.01,1+2.7*k*k*k+1.7*k*k));
+  if(w.t===1){tweens.delete(o);if(w.out)scene.remove(o);else o.scale.copy(w.to)}
+}
+function popIn(o){tweens.set(o,{to:o.scale.clone(),t:0});o.scale.multiplyScalar(.01)}
+function popOut(o){scene.attach(o);tweens.set(o,{to:o.scale.clone(),t:0,out:true})}
+
+// ---------- sky ----------
+scene.fog=new THREE.Fog('#2a1650',8,40);
+const stars=Array.from({length:500},()=>V().randomDirection().multiplyScalar(30)).map(v=>v.setY(Math.abs(v.y)));
+scene.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(stars),new THREE.PointsMaterial({color:'#ffd9ee',size:.12,fog:false})));
+scene.background.set('#160b30');
+
 function summon(){
   const q=camera.getWorldQuaternion(new THREE.Quaternion()), f=V().set(0,0,-1).applyQuaternion(q).setY(0).normalize();
   panel.position.copy(camera.getWorldPosition(V())).addScaledVector(f,.8); panel.position.y-=.25;
-  panel.lookAt(camera.getWorldPosition(V()));
+  panel.lookAt(camera.getWorldPosition(V())); menuOpen=true;
 }
 
 // ---------- pointing, grabbing, hands ----------
@@ -243,7 +472,7 @@ function pick(){
   const m=ray.intersectObject(panel)[0], o=ray.intersectObjects(stuff.children,true)[0];
   if(m&&(!o||m.distance<o.distance)){
     const x=m.uv.x*768, y=(1-m.uv.y)*640, b=buttons.find(b=>x>b.x&&x<b.x+182&&y>b.y&&y<b.y+70);
-    if(b){b.fn();draw();save()} return {menu:true};
+    if(b){pressed=b.name;sfx(700,.08,.15,'triangle',1.5);buzz(.5,30);setTimeout(()=>{pressed=null;render()},120);b.fn();draw();save()} return {menu:true};
   }
   if(o){let n=o.object;while(n.parent!==stuff)n=n.parent;return {obj:n}}
   return {floor:ray.intersectObject(floor)[0]?.point};
@@ -257,6 +486,7 @@ const hands=new XRHandModelFactory(), ctrls=[0,1].map(i=>{
   c.addEventListener('connected',e=>{c.userData.src=e.data;dot.visible=!e.data.hand});
   c.addEventListener('disconnected',()=>c.userData.src=null);
   c.addEventListener('selectstart',()=>{
+    c.userData.pressing=true;
     ray.ray.origin.setFromMatrixPosition(c.matrixWorld);
     ray.ray.direction.set(0,0,-1).transformDirection(c.matrixWorld);
     if(orb.visible&&c.userData.src?.handedness!=='left'){
@@ -264,14 +494,26 @@ const hands=new XRHandModelFactory(), ctrls=[0,1].map(i=>{
       if(tip&&tip.getWorldPosition(V()).distanceTo(orb.position)<.1) return summon();
     }
     if(fired(ray.ray.origin,ray.ray.direction,c))return;
+    if(testing&&adult){
+      const at=handPos(c); let best=null, bd=.08;
+      for(const m of [...stuff.children,...[...held.values()].map(h=>h.o)]){
+        if(m.userData.t!=='part')continue;
+        const d=new THREE.Box3().setFromObject(m).distanceToPoint(at); if(d<=bd){best=m;bd=d}
+      }
+      if(best){
+        if([...held.values()].some(h=>h.o===best)){ if(best.userData.limbs)reach(c,best); return }
+        best.userData.body.wakeUp(); c.attach(best); held.set(c,{o:best,v:V(),last:best.getWorldPosition(V())}); return;
+      }
+    }
     const r=pick();
     if(r.obj){
+      if(testing&&r.obj.userData.t==='part'&&adult)return;
       if(testing){hit(r.obj,ray.ray.direction); if(!r.obj.userData.body)return}
       else select(r.obj);
       c.attach(r.obj); held.set(c,{o:r.obj,v:V(),last:r.obj.getWorldPosition(V())});
     } else if(r.floor){rig.position.x+=r.floor.x-camera.getWorldPosition(V()).x;rig.position.z+=r.floor.z-camera.getWorldPosition(V()).z}
   });
-  c.addEventListener('selectend',()=>drop(c));
+  c.addEventListener('selectend',()=>{c.userData.pressing=false;release(c);drop(c)});
   c.addEventListener('squeezestart',summon);
   return c;
 });
@@ -306,7 +548,8 @@ function fire(origin,dir){
   let o=h.object;while(o.parent!==stuff)o=o.parent; hit(o,dir); return h.point;
 }
 const frames=[];
-const api={fire,hit,get world(){return world},held:()=>[...held.values()].map(h=>h.o),onFrame:f=>frames.push(f),camera,fx,controllers:()=>ctrls,isTesting:()=>testing,tab:(n,items)=>{tabs.set(n,items);draw()},onTrigger:(n,f)=>triggers.set(n,f),THREE,CANNON,scene,add,get objects(){return stuff.children},onUpdate:f=>updates.push(f),button:(n,f)=>{extra.push([n,f]);draw()}};
+scene.add(gore);
+const api={app:(n,a)=>{apps.set(n,a);appTab()},put,rebody,say,sfx,buzz,handPos,ControllerFactory:XRControllerModelFactory,fire,hit,get world(){return world},held:()=>[...held.values()].map(h=>h.o),onFrame:f=>frames.push(f),camera,fx,controllers:()=>ctrls,isTesting:()=>testing,tab:(n,items)=>{tabs.set(n,items);draw()},onTrigger:(n,f)=>triggers.set(n,f),THREE,CANNON,scene,add,get objects(){return stuff.children},onUpdate:f=>updates.push(f),button:(n,f)=>{extra.push([n,f]);draw()}};
 window.Forge=api;
 const plugins=embed?.plugins??[];
 function runPlugin(code){try{new Function('Forge',code)(api)}catch(e){alert('Plugin error: '+e.message)}}
@@ -330,16 +573,11 @@ function ask(title,text,yes,no){return new Promise(done=>{
 })}
 let asking=false;
 async function gate(){
-  if(asking)return false; asking=true; let ok=true;
-  for(const [t,x,y] of [
-    ['Terms of service (1 of 2)','Everything in 18+ mode is fiction for your own entertainment. Do not use it to depict real people.','I accept'],
-    ['Terms of service (2 of 2)','You are responsible for who uses your headset and who gets your builds. Do not show or share 18+ content with anyone under 18.','I accept'],
-    ['Warning (1 of 2)','This mode has inappropriate content that is not recommended for younger audiences: realistic blood, open wounds and dismemberment.','I understand'],
-    ['Warning (2 of 2)','Gore can be upsetting, especially up close in VR. If you are not 18 or older, you must leave now.','I am 18 or older']
-  ]) if(!await ask(t,x,y,'I am under 18 or do not agree')){ok=false;break}
+  if(asking)return false; asking=true;
+  const ok=await ask('Realism mode','This mode is not recommended for younger audiences. It shows graphic gore.','Turn it on','Cancel');
   asking=false; return ok;
 }
-function setAdult(v){setTest(false); adult=v; load(serialize());$('adult').textContent='18+ gore: '+(v?'on':'off');draw()}
+function setAdult(v){setTest(false); adult=v; load(serialize());$('adult').textContent='Realism mode: '+(v?'on':'off');draw()}
 $('adult').onclick=async()=>{if(adult||await gate())setAdult(!adult)};
 
 const builtin=JSON.parse($('builtin').textContent);
@@ -409,6 +647,10 @@ R.setAnimationLoop(()=>{
     if(m.position.y<.005){fx.remove(m); if(Math.random()<.3)stain(m.position.x,m.position.z,.04+Math.random()*.1)}
   }
   while(fx.children.length>600)fx.remove(fx.children[0]);
+  if(testing&&adult){stepTear(dt);stepPulls();stepSpines(dt)}
+  stepMenu(dt); stepGame(dt); stepDoll();
+  [...tweens.keys()].forEach(o=>tween(o,dt));
+  if(testing&&app){try{app.update?.(dt)}catch(e){console.error(e);stopApp()}}
   frames.forEach(f=>f(dt));
   sel?.box.update();
   R.render(scene,camera);
